@@ -6,9 +6,27 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>@ViewData["Title"] - meteorIngestApp</title>
     <link rel="stylesheet" href="~/lib/bootstrap/dist/css/bootstrap.min.css" />
-    <link rel="stylesheet" href="~/css/site.css" />
+    <link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
 </head>
-<body>
+<body class="@(ViewData["ImageViewer"] as bool? == true ? "image-viewer-page" : null)">
+    @if (ViewData["ImageViewer"] as bool? == true)
+    {
+        <header class="viewer-header">
+            <a asp-controller="Home" asp-action="Images" asp-route-sortOrder="@ViewData["CurrentSort"]" asp-route-currentFilter="@ViewData["CurrentSearchString"]" asp-route-pageNumber="@ViewData["CurrentPage"]">&larr; Images</a>
+            <details class="viewer-menu">
+                <summary>Menu</summary>
+                <nav aria-label="Main navigation">
+                    <a asp-controller="Home" asp-action="Index">Home</a>
+                    <a asp-controller="Home" asp-action="Reorder">Reorder</a>
+                    <a asp-controller="Home" asp-action="DeleteUnselected">Delete Unselected</a>
+                    <a asp-controller="Home" asp-action="generateXML">Generate XML</a>
+                    <a asp-controller="Home" asp-action="Privacy">Privacy</a>
+                </nav>
+            </details>
+        </header>
+    }
+    else
+    {
     <header>
         <nav class="navbar navbar-expand-sm navbar-toggleable-sm navbar-light bg-white border-bottom box-shadow mb-3">
             <div class="container">
@@ -36,17 +54,21 @@
             </div>
         </nav>
     </header>
-    <div class="container">
-        <main role="main" class="pb-3">
+    }
+    <div class="@(ViewData["ImageViewer"] as bool? == true ? "viewer-main" : "container")">
+        <main role="main" class="@(ViewData["ImageViewer"] as bool? == true ? "viewer-content" : "pb-3")">
             @RenderBody()
         </main>
     </div>
 
-    <footer class="border-top footer text-muted">
-        <div class="container">
-            &copy; 2019 - meteorIngestApp - <a asp-area="" asp-controller="Home" asp-action="Privacy">Privacy</a>
-        </div>
-    </footer>
+    @if (ViewData["ImageViewer"] as bool? != true)
+    {
+        <footer class="border-top footer text-muted">
+            <div class="container">
+                &copy; 2019 - meteorIngestApp - <a asp-area="" asp-controller="Home" asp-action="Privacy">Privacy</a>
+            </div>
+        </footer>
+    }
     <script src="~/lib/jquery/dist/jquery.min.js"></script>
     <script src="~/lib/bootstrap/dist/js/bootstrap.bundle.min.js"></script>
     <script src="~/js/site.js" asp-append-version="true"></script>

@@ -69,3 +69,144 @@ body {
   white-space: nowrap;
   line-height: 60px; /* Vertically center the text there */
 }
+
+.image-viewer-page {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+  min-height: 22rem;
+  margin: 0;
+}
+
+.viewer-header, .viewer-toolbar {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  padding: .3rem .6rem;
+  border-bottom: 1px solid #dee2e6;
+  background: #fff;
+}
+
+.viewer-header {
+  justify-content: space-between;
+  flex-shrink: 0;
+}
+
+.viewer-menu {
+  position: relative;
+}
+
+.viewer-menu summary, .viewer-details summary {
+  cursor: pointer;
+}
+
+.viewer-menu nav, .viewer-menu > div {
+  position: absolute;
+  z-index: 3;
+  right: 0;
+  min-width: 12rem;
+  padding: .35rem;
+  background: #fff;
+  border: 1px solid #dee2e6;
+  box-shadow: 0 .25rem .75rem rgba(0, 0, 0, .15);
+}
+
+.viewer-menu nav a, .viewer-menu > div a {
+  display: block;
+  padding: .35rem .5rem;
+  white-space: nowrap;
+}
+
+.viewer-main, .viewer-content, .viewer-form {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.viewer-main, .viewer-content, .viewer-form {
+  display: flex;
+  flex-direction: column;
+}
+
+.viewer-toolbar, .viewer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem;
+}
+
+.viewer-toolbar {
+  justify-content: space-between;
+  flex-shrink: 0;
+}
+
+.viewer-training {
+  margin: 0 .35rem;
+  white-space: nowrap;
+}
+
+.viewer-filename {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.viewer-stage {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  overflow: hidden;
+  background: #14171b;
+}
+
+.viewer-stage svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.viewer-magnifier {
+  position: absolute;
+  width: 200px;
+  height: 200px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background-repeat: no-repeat;
+  pointer-events: none;
+}
+
+.viewer-details {
+  flex: 0 0 auto;
+  max-height: 45%;
+  overflow: auto;
+  padding: .3rem .6rem;
+  border-top: 1px solid #dee2e6;
+}
+
+.viewer-detail-content {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  padding-top: .5rem;
+}
+
+.viewer-fields {
+  display: grid;
+  flex: 1 1 30rem;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: .25rem .75rem;
+}
+
+.viewer-fields .form-group {
+  margin-bottom: .5rem;
+}
+
+@media (max-width: 576px) {
+  .viewer-filename {
+    display: none;
+  }
+}
