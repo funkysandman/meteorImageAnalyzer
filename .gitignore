@@ -338,3 +338,11 @@ ASALocalRun/
 
 # BeatPulse healthcheck temp database
 healthchecksdb
+/meteorIngest/corpusDetections.csv
+/meteorIngest/corpusDetectionsAll.csv
+/meteorIngest/skyImages - archive-Aug-31-2020.db
+/meteorIngest/skyImages - Copy (2).db
+/meteorIngest/skyImagesCorpus.db
+/meteorIngest/skyImages_detected.db
+/meteorIngest/skyImages.db-shm
+/meteorIngest/skyImages.db-wal
