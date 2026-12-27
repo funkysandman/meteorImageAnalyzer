@@ -18,6 +18,8 @@ using Microsoft.IdentityModel.Protocols;
 using System.Configuration;
 using System.IO.Compression;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
+using Microsoft.AspNetCore.Hosting;
 
 namespace meteorIngest.Controllers
 {
@@ -29,11 +31,159 @@ namespace meteorIngest.Controllers
     {
         private readonly MeteorIngestContext _context;
         private readonly IConfiguration _configuration;
+        private readonly IWebHostEnvironment _env;
+        private readonly ILogger<SkyImagesController> _logger;
         const bool local = true;
-        public SkyImagesController(MeteorIngestContext context, IConfiguration configuration )
+        private const string LegacyImageDirectory = "\\home\\site\\wwwroot\\images";
+
+        public SkyImagesController(MeteorIngestContext context, IConfiguration configuration, IWebHostEnvironment env, ILogger<SkyImagesController> logger)
         {
             _context = context;
             _configuration = configuration;
+            _env = env;
+            _logger = logger;
+        }
+
+        // Order: "LocalImagePath" setting, then the legacy App Service folder if it exists on the current drive, then <content root>\images
+        private string ImageDirectory
+        {
+            get
+            {
+                var configured = _configuration["LocalImagePath"];
+                if (!string.IsNullOrWhiteSpace(configured))
+                {
+                    return Path.GetFullPath(configured, _env.ContentRootPath);
+                }
+
+                var legacy = Path.GetFullPath(LegacyImageDirectory);
+                if (Directory.Exists(legacy))
+                {
+                    return legacy;
+                }
+
+                return Path.Combine(_env.ContentRootPath, "images");
+            }
+        }
+
+        // Only plain file names are accepted so a client can't read, write or delete outside the image folder
+        private bool TryGetImagePath(string filename, out string path)
+        {
+            path = null;
+            if (string.IsNullOrWhiteSpace(filename) || filename == "." || filename == ".." || filename != Path.GetFileName(filename))
+            {
+                return false;
+            }
+
+            path = Path.Combine(ImageDirectory, filename);
+            return true;
+        }
+
+        private CloudBlobContainer GetBlobContainer()
+        {
+            string storageConnection = _configuration.GetSection("myStorage").Value;
+            CloudStorageAccount cloudStorageAccount = CloudStorageAccount.Parse(storageConnection);
+            CloudBlobClient blobClient = cloudStorageAccount.CreateCloudBlobClient();
+            return blobClient.GetContainerReference("found");
+        }
+
+        // Writes to a temp file and renames it so a failed write never leaves a partial image under the real name
+        private static async Task WriteImageFileAsync(string path, byte[] data)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            var tempPath = path + ".tmp";
+            try
+            {
+                await System.IO.File.WriteAllBytesAsync(tempPath, data);
+                System.IO.File.Move(tempPath, path, true);
+            }
+            catch
+            {
+                try
+                {
+                    if (System.IO.File.Exists(tempPath))
+                    {
+                        System.IO.File.Delete(tempPath);
+                    }
+                }
+                catch
+                {
+                    // keep the original exception
+                }
+
+                throw;
+            }
+        }
+
+        // Loads the stored image into skyImage.imageData; returns false if the image file/blob doesn't exist
+        private async Task<bool> PopulateImageDataAsync(SkyImage skyImage)
+        {
+            byte[] bytes;
+            if (local)
+            {
+                if (!TryGetImagePath(skyImage.filename, out var path) || !System.IO.File.Exists(path))
+                {
+                    _logger.LogWarning("Image file for SkyImage {Id} ('{Filename}') was not found in {Directory}", skyImage.skyImageId, skyImage.filename, ImageDirectory);
+                    return false;
+                }
+
+                bytes = await System.IO.File.ReadAllBytesAsync(path);
+            }
+            else
+            {
+                CloudBlockBlob blockBlob = GetBlobContainer().GetBlockBlobReference(skyImage.filename);
+                if (!await blockBlob.ExistsAsync())
+                {
+                    _logger.LogWarning("Blob for SkyImage {Id} ('{Filename}') was not found", skyImage.skyImageId, skyImage.filename);
+                    return false;
+                }
+
+                using (var memStream = new MemoryStream())
+                {
+                    await blockBlob.DownloadToStreamAsync(memStream);
+                    bytes = memStream.ToArray();
+                }
+            }
+
+            skyImage.imageData ??= new ImageData { skyImageId = skyImage.skyImageId };
+            skyImage.imageData.imageData = Convert.ToBase64String(bytes);
+            return true;
+        }
+
+        // Best effort: the database row is already gone/committed, so failures are logged rather than thrown
+        private async Task TryDeleteImageFilesAsync(string filename)
+        {
+            try
+            {
+                if (local)
+                {
+                    if (!TryGetImagePath(filename, out var path))
+                    {
+                        _logger.LogWarning("Skipping delete of image with invalid filename '{Filename}'", filename);
+                        return;
+                    }
+
+                    if (System.IO.File.Exists(path))
+                    {
+                        System.IO.File.Delete(path);
+                    }
+
+                    var xmlPath = Path.ChangeExtension(path, ".xml");
+                    if (System.IO.File.Exists(xmlPath))
+                    {
+                        System.IO.File.Delete(xmlPath);
+                    }
+                }
+                else
+                {
+                    var container = GetBlobContainer();
+                    await container.GetBlockBlobReference(filename).DeleteIfExistsAsync();
+                    await container.GetBlockBlobReference(filename.Replace(".jpg", ".xml")).DeleteIfExistsAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to delete stored image '{Filename}'; the file may be orphaned", filename);
+            }
         }
 
         // GET: api/SkyImages
@@ -246,50 +396,17 @@ namespace meteorIngest.Controllers
                 .ThenInclude(si => si.bbox)
                 .FirstOrDefaultAsync(i => i.skyImageId == id);
 
-
-
             if (skyImage == null)
             {
                 return NotFound();
             }
 
-            if (local)
+            if (!await PopulateImageDataAsync(skyImage))
             {
-
-                byte[] bytes = System.IO.File.ReadAllBytes(Path.Combine("\\home\\site\\wwwroot\\images\\", skyImage.filename));
-
-
-                string base64String = Convert.ToBase64String(bytes);
-                skyImage.imageData.imageData = base64String;
-                return skyImage;
-
-            }
-            else
-            {
-                //get image from cloud storage
-                string storageConnection = _configuration.GetSection("myStorage").Value;
-
-                CloudStorageAccount cloudStorageAccount = CloudStorageAccount.Parse(storageConnection);
-                CloudBlobClient blobClient = cloudStorageAccount.CreateCloudBlobClient();
-
-
-
-                CloudBlobContainer cloudBlobContainer = blobClient.GetContainerReference("found");
-
-
-                CloudBlockBlob blockBlob = cloudBlobContainer.GetBlockBlobReference(skyImage.filename);
-
-
-
-                MemoryStream memStream = new MemoryStream();
-
-                await blockBlob.DownloadToStreamAsync(memStream);
-                var byteArray = memStream.ToArray();
-                string base64String = Convert.ToBase64String(byteArray);
-                skyImage.imageData.imageData = base64String;
-                return skyImage;
+                return NotFound($"Image file for '{skyImage.filename}' was not found.");
             }
 
+            return skyImage;
         }
 
         [HttpGet("fullNext/{rank}")] //only bother with unselected ones for now
@@ -302,53 +419,18 @@ namespace meteorIngest.Controllers
                     .Include(c => c.detectedObjects)
                     .ThenInclude(si => si.bbox)
                     .Where(s => s.rank > rank && (s.selectedForTraining == false || allImages)).OrderBy(b => b.rank).FirstOrDefaultAsync();
-       
-       
-
-
 
             if (skyImage == null)
             {
                 return NotFound();
             }
 
-            if (local)
+            if (!await PopulateImageDataAsync(skyImage))
             {
-
-                byte[] bytes = System.IO.File.ReadAllBytes(Path.Combine("\\home\\site\\wwwroot\\images\\", skyImage.filename));
-
-
-                string base64String = Convert.ToBase64String(bytes);
-                skyImage.imageData.imageData = base64String;
-                return skyImage;
-
-            }
-            else
-            {
-                //get image from cloud storage
-                string storageConnection = _configuration.GetSection("myStorage").Value;
-
-                CloudStorageAccount cloudStorageAccount = CloudStorageAccount.Parse(storageConnection);
-                CloudBlobClient blobClient = cloudStorageAccount.CreateCloudBlobClient();
-
-
-
-                CloudBlobContainer cloudBlobContainer = blobClient.GetContainerReference("found");
-
-
-                CloudBlockBlob blockBlob = cloudBlobContainer.GetBlockBlobReference(skyImage.filename);
-
-
-
-                MemoryStream memStream = new MemoryStream();
-
-                await blockBlob.DownloadToStreamAsync(memStream);
-                var byteArray = memStream.ToArray();
-                string base64String = Convert.ToBase64String(byteArray);
-                skyImage.imageData.imageData = base64String;
-                return skyImage;
+                return NotFound($"Image file for '{skyImage.filename}' was not found.");
             }
 
+            return skyImage;
         }
 
         [HttpGet("fullPrev/{rank}")] //only bother with unselected ones for now
@@ -361,53 +443,17 @@ namespace meteorIngest.Controllers
                 .ThenInclude(si => si.bbox)
                 .Where(s => s.rank < rank && (s.selectedForTraining == false || allImages)).OrderByDescending(b => b.rank).FirstOrDefaultAsync();
 
-
-
-
-
-
             if (skyImage == null)
             {
                 return NotFound();
             }
 
-            if (local)
+            if (!await PopulateImageDataAsync(skyImage))
             {
-
-                byte[] bytes = System.IO.File.ReadAllBytes(Path.Combine("\\home\\site\\wwwroot\\images\\", skyImage.filename));
-
-
-                string base64String = Convert.ToBase64String(bytes);
-                skyImage.imageData.imageData = base64String;
-                return skyImage;
-
-            }
-            else
-            {
-                //get image from cloud storage
-                string storageConnection = _configuration.GetSection("myStorage").Value;
-
-                CloudStorageAccount cloudStorageAccount = CloudStorageAccount.Parse(storageConnection);
-                CloudBlobClient blobClient = cloudStorageAccount.CreateCloudBlobClient();
-
-
-
-                CloudBlobContainer cloudBlobContainer = blobClient.GetContainerReference("found");
-
-
-                CloudBlockBlob blockBlob = cloudBlobContainer.GetBlockBlobReference(skyImage.filename);
-
-
-
-                MemoryStream memStream = new MemoryStream();
-
-                await blockBlob.DownloadToStreamAsync(memStream);
-                var byteArray = memStream.ToArray();
-                string base64String = Convert.ToBase64String(byteArray);
-                skyImage.imageData.imageData = base64String;
-                return skyImage;
+                return NotFound($"Image file for '{skyImage.filename}' was not found.");
             }
 
+            return skyImage;
         }
 
 
@@ -459,9 +505,18 @@ namespace meteorIngest.Controllers
                 return BadRequest();
             }
 
+            if (!TryGetImagePath(skyImage.filename, out var imagePath))
+            {
+                return BadRequest("Invalid image filename.");
+            }
+
             var si = findImage(skyImage.filename);
             if (si == null)
             {
+                if (skyImage.imageData == null || string.IsNullOrEmpty(skyImage.imageData.imageData))
+                {
+                    return BadRequest("imageData is required for a new image.");
+                }
 
 
             
@@ -472,7 +527,15 @@ namespace meteorIngest.Controllers
             skyImage.imageSet = setID;
 
             //get file image
-            var imageDataByteArray = Convert.FromBase64String(skyImage.imageData.imageData);
+            byte[] imageDataByteArray;
+            try
+            {
+                imageDataByteArray = Convert.FromBase64String(skyImage.imageData.imageData);
+            }
+            catch (FormatException)
+            {
+                return BadRequest("imageData is not valid base64.");
+            }
 
             //When creating a stream, you need to reset the position, without it you will see that you always write files with a 0 byte length. 
             var imageDataStream = new MemoryStream(imageDataByteArray);
@@ -480,14 +543,7 @@ namespace meteorIngest.Controllers
             //
             if (local)
             {
-                using (FileStream file = new FileStream(Path.Combine("\\home\\site\\wwwroot\\images\\", skyImage.filename), FileMode.Create, System.IO.FileAccess.Write))
-                {
-                    byte[] bytes = new byte[imageDataStream.Length];
-                    imageDataStream.Read(bytes, 0, (int)imageDataStream.Length);
-
-                    file.Write(bytes, 0, bytes.Length);
-                    imageDataStream.Close();
-                }
+                await WriteImageFileAsync(imagePath, imageDataByteArray);
             }
             else
             {
@@ -530,10 +586,9 @@ namespace meteorIngest.Controllers
                 //combine detections
                 foreach (SkyObjectDetection sod in skyImage.detectedObjects)
                 {
-                    sod.skyObjectID = si.detectedObjects.Max(b => b.skyObjectID) + 1;
-                    sod.bbox.boundingBoxId = si.detectedObjects.Max(b => b.bbox.boundingBoxId)+1;
+                    // keys are database generated; leaving them unset makes EF insert these as new rows
                     sod.skyObjectClass = "TEST:" + sod.skyObjectClass;
-                    sod.skyImageId = skyImage.skyImageId;
+                    sod.skyImageId = si.skyImageId;
                     si.detectedObjects.Add(sod);
                 }
               
@@ -585,7 +640,10 @@ namespace meteorIngest.Controllers
 
 
             //
-            skyImage.imageData.imageData = "";//erase image from database
+            if (skyImage.imageData != null)
+            {
+                skyImage.imageData.imageData = "";//erase image from database
+            }
             if (si!=null)
             {
                 _context.SkyImages.Update(si);
@@ -594,7 +652,16 @@ namespace meteorIngest.Controllers
             }
             else {
                 _context.SkyImages.Add(skyImage);
-                await _context.SaveChangesAsync();
+                try
+                {
+                    await _context.SaveChangesAsync();
+                }
+                catch
+                {
+                    // don't leave an image with no database row behind
+                    await TryDeleteImageFilesAsync(skyImage.filename);
+                    throw;
+                }
                 return CreatedAtAction(nameof(GetSkyImage), new { id = skyImage.skyImageId }, skyImage);
             }
             
@@ -661,16 +728,19 @@ namespace meteorIngest.Controllers
         {
             //gather all images from the last 60 seconds with same camera
 
-            foreach (SkyImage si in _context.SkyImages)
+            // images flagged for training keep their existing imageSet and rank; only unflagged images are regrouped and ranked
+            foreach (SkyImage si in _context.SkyImages.Where(x => !x.selectedForTraining))
             {
                 si.imageSet = -1;
 
 
             }
             await _context.SaveChangesAsync();
-            var allMeteors = _context.SkyImages.Include(x => x.detectedObjects)
+            var allMeteors = _context.SkyImages.Where(x => !x.selectedForTraining).Include(x => x.detectedObjects)
                 .ThenInclude(y => y.bbox).OrderBy(y => y.camera).OrderBy(x => x.date);
-            int maxCount = 1;
+            // start numbering after the sets already used by flagged images so set numbers don't collide
+            int maxCount = (await _context.SkyImages.Where(x => x.selectedForTraining).Select(x => (int?)x.imageSet).MaxAsync() ?? 0) + 1;
+            if (maxCount < 1) maxCount = 1;
             SkyImage anImage = new SkyImage();
             anImage.imageSet = 0;
             anImage.camera = "";
@@ -680,7 +750,7 @@ namespace meteorIngest.Controllers
                 aMeteor.imageSet = maxCount;
                 DateTime minDate = aMeteor.date - new TimeSpan(0, 0, 15);
                 DateTime maxDate = aMeteor.date + new TimeSpan(0, 0, 15);
-                var allMeteors2 = _context.SkyImages.Where(z => z.date > minDate && z.date < maxDate && z.camera == aMeteor.camera).Include(x => x.detectedObjects)
+                var allMeteors2 = _context.SkyImages.Where(z => !z.selectedForTraining && z.date > minDate && z.date < maxDate && z.camera == aMeteor.camera).Include(x => x.detectedObjects)
                 .ThenInclude(y => y.bbox).OrderBy(y => y.camera).OrderBy(x => x.date);
                 foreach (SkyImage aMeteor2 in allMeteors2)
 
@@ -692,7 +762,7 @@ namespace meteorIngest.Controllers
                         foreach (SkyObjectDetection meteordetObj2 in meteors2)
                         {
                             Rectangle r1 = new Rectangle(meteordetObj1.bbox.xmin, meteordetObj1.bbox.ymin, meteordetObj1.bbox.xmax - meteordetObj1.bbox.xmin, meteordetObj1.bbox.ymax - meteordetObj1.bbox.ymin);
-                            Rectangle r2 = new Rectangle(meteordetObj2.bbox.xmin, meteordetObj2.bbox.ymin, meteordetObj1.bbox.xmax - meteordetObj2.bbox.xmin, meteordetObj2.bbox.ymax - meteordetObj1.bbox.ymin);
+                            Rectangle r2 = new Rectangle(meteordetObj2.bbox.xmin, meteordetObj2.bbox.ymin, meteordetObj2.bbox.xmax - meteordetObj2.bbox.xmin, meteordetObj2.bbox.ymax - meteordetObj2.bbox.ymin);
                             if (r1.IntersectsWith(r2))
                             {
                                 //probably the same object
@@ -754,7 +824,7 @@ namespace meteorIngest.Controllers
             int rank = 1;
             var imageList = _context.SkyImages
                   //  .FromSqlRaw("Select * from SkyImages a order by  (select count(*) from SkyImages c where c.imageSet = a.imageSet),(select max(score) from SkyObjectDetection where skyImageId=a.skyImageId and skyObjectClass like '%meteor') desc")
-                      .FromSqlRaw("Select * from SkyImages a order by  (select max(score) from SkyObjectDetection where skyImageId=a.skyImageId and skyObjectClass like '%meteor') desc")
+                      .FromSqlRaw("Select * from SkyImages a where a.selectedForTraining = 0 order by  (select max(score) from SkyObjectDetection where skyImageId=a.skyImageId and skyObjectClass like '%meteor') desc")
 
                     .ToList<SkyImage>();
             foreach (SkyImage skyI in imageList)
@@ -855,7 +925,14 @@ namespace meteorIngest.Controllers
                 }
                 else
                 {
-                    xmlTree.Save("\\home\\site\\wwwroot\\images\\" + skyImage.filename.Replace(".jpg", ".xml"));
+                    if (!TryGetImagePath(skyImage.filename, out var imagePath))
+                    {
+                        _logger.LogWarning("Skipping XML for SkyImage {Id}: invalid filename '{Filename}'", skyImage.skyImageId, skyImage.filename);
+                        continue;
+                    }
+
+                    Directory.CreateDirectory(Path.GetDirectoryName(imagePath));
+                    xmlTree.Save(Path.ChangeExtension(imagePath, ".xml"));
                 }
 
             }
@@ -863,7 +940,6 @@ namespace meteorIngest.Controllers
 
             return NoContent();
         }
-        [HttpGet("generateXMLlocal/")]
         //public async Task<ActionResult> GenerateXMLlocal()
         //{
 
@@ -959,78 +1035,65 @@ namespace meteorIngest.Controllers
         {
             var skyImage = await _context.SkyImages
                 .Include(c => c.detectedObjects)
-                .ThenInclude(si => si.bbox).FirstAsync(y => y.skyImageId == id);
+                .ThenInclude(si => si.bbox).FirstOrDefaultAsync(y => y.skyImageId == id);
 
 
             if (skyImage == null)
             {
                 return NotFound();
             }
-            if (local)
-            {
-                System.IO.File.Delete(Path.Combine("\\home\\site\\wwwroot\\images\\", skyImage.filename));
-            }
-            else
-            {
-                string storageConnection = _configuration.GetSection("myStorage").Value;
-                CloudStorageAccount cloudStorageAccount = CloudStorageAccount.Parse(storageConnection);
-
-                //create a block blob 
-                CloudBlobClient cloudBlobClient = cloudStorageAccount.CreateCloudBlobClient();
-
-                //create a container 
-                CloudBlobContainer cloudBlobContainer = cloudBlobClient.GetContainerReference("found");
-                CloudBlockBlob cloudBlockBlob = cloudBlobContainer.GetBlockBlobReference(skyImage.filename);
-                await cloudBlockBlob.DeleteIfExistsAsync();
-                cloudBlockBlob = cloudBlobContainer.GetBlockBlobReference(skyImage.filename.Replace(".jpg", ".xml"));
-                await cloudBlockBlob.DeleteIfExistsAsync();
-            }
           
-            _context.SkyImages.Remove(skyImage);
+            RemoveWithBoundingBoxes(skyImage);
             await _context.SaveChangesAsync();
+            await TryDeleteImageFilesAsync(skyImage.filename);
 
             return skyImage;
         }
 
         // DELETE: api/SkyImages
         [HttpDelete]
-        public async Task<ActionResult<SkyImage>> DeleteAll()
+        public async Task<ActionResult<SkyImage>> DeleteAll(bool confirm = false)
         {
-
-            foreach (SkyImage si in _context.SkyImages.Include(c => c.detectedObjects)
-                .ThenInclude(v => v.bbox))
+            if (!confirm)
             {
-                if (local)
+                return BadRequest("This deletes every image and its database record. Repeat the request with ?confirm=true to proceed.");
+            }
+
+            var images = await _context.SkyImages.Include(c => c.detectedObjects)
+                .ThenInclude(v => v.bbox).ToListAsync();
+            await DeleteImagesAsync(images);
+
+            return NoContent();
+        }
+
+        // The detection -> bounding box foreign key doesn't cascade, so boxes must be removed explicitly or they are orphaned
+        private void RemoveWithBoundingBoxes(SkyImage image)
+        {
+            foreach (var detection in image.detectedObjects ?? Enumerable.Empty<SkyObjectDetection>())
+            {
+                if (detection.bbox != null)
                 {
-                    try
-                    {
-                        System.IO.File.Delete(Path.Combine("\\home\\site\\wwwroot\\images\\", si.filename));
-                    }
-                    catch
-                    { }
-
+                    _context.Remove(detection.bbox);
                 }
-                else
-                {
-                    string storageConnection = _configuration.GetSection("myStorage").Value;
-                    CloudStorageAccount cloudStorageAccount = CloudStorageAccount.Parse(storageConnection);
+            }
 
-                    //create a block blob 
-                    CloudBlobClient cloudBlobClient = cloudStorageAccount.CreateCloudBlobClient();
+            _context.SkyImages.Remove(image);
+        }
 
-                    //create a container 
-                    CloudBlobContainer cloudBlobContainer = cloudBlobClient.GetContainerReference("found");
-                    CloudBlockBlob cloudBlockBlob = cloudBlobContainer.GetBlockBlobReference(si.filename);
-                    await cloudBlockBlob.DeleteIfExistsAsync();
-                    cloudBlockBlob = cloudBlobContainer.GetBlockBlobReference(si.filename.Replace(".jpg", ".xml"));
-                    await cloudBlockBlob.DeleteIfExistsAsync();
-                }
-                _context.SkyImages.Remove(si);
-
+        // Deletes the database rows first, then the stored images, so a failed save can't leave rows pointing at deleted files
+        private async Task DeleteImagesAsync(List<SkyImage> images)
+        {
+            var filenames = images.Select(i => i.filename).ToList();
+            foreach (var image in images)
+            {
+                RemoveWithBoundingBoxes(image);
             }
             await _context.SaveChangesAsync();
 
-            return null;
+            foreach (var filename in filenames)
+            {
+                await TryDeleteImageFilesAsync(filename);
+            }
         }
 
         // DELETE: api/SkyImages
@@ -1042,43 +1105,11 @@ namespace meteorIngest.Controllers
 
         }
 
-            foreach (SkyImage si in _context.SkyImages.Where(x => x.selectedForTraining == false).Include(c => c.detectedObjects)
-                .ThenInclude(v => v.bbox))
-            {
-                if (local)
-                {
-                    try
-                    {
-                        System.IO.File.Delete(Path.Combine("\\home\\site\\wwwroot\\images\\", si.filename));
-                    }
-                    catch
-                    { }
+            var images = await _context.SkyImages.Where(x => x.selectedForTraining == false).Include(c => c.detectedObjects)
+                .ThenInclude(v => v.bbox).ToListAsync();
+            await DeleteImagesAsync(images);
 
-                }
-                else
-                {
-
-                    string storageConnection = _configuration.GetSection("myStorage").Value;
-                    CloudStorageAccount cloudStorageAccount = CloudStorageAccount.Parse(storageConnection);
-
-                    //create a block blob 
-                    CloudBlobClient cloudBlobClient = cloudStorageAccount.CreateCloudBlobClient();
-
-                    //create a container 
-                    CloudBlobContainer cloudBlobContainer = cloudBlobClient.GetContainerReference("found");
-                    //create a container 
-
-                    CloudBlockBlob cloudBlockBlob = cloudBlobContainer.GetBlockBlobReference(si.filename);
-                    await cloudBlockBlob.DeleteIfExistsAsync();
-                    cloudBlockBlob = cloudBlobContainer.GetBlockBlobReference(si.filename.Replace(".jpg", ".xml"));
-                    await cloudBlockBlob.DeleteIfExistsAsync();
-                }
-                _context.SkyImages.Remove(si);
-
-            }
-            await _context.SaveChangesAsync();
-
-            return null;
+            return NoContent();
         }
         // DELETE: api/SkyImages
         [HttpDelete("deleteImageSet/{id}")]
@@ -1089,43 +1120,11 @@ namespace meteorIngest.Controllers
 
             }
 
-            foreach (SkyImage si in _context.SkyImages.Where(x => x.imageSet==id && x.selectedForTraining==false).Include(c => c.detectedObjects)
-                .ThenInclude(v => v.bbox))
-            {
-                if (local)
-                {
-                    try
-                    {
-                        System.IO.File.Delete(Path.Combine("\\home\\site\\wwwroot\\images\\", si.filename));
-                    }
-                    catch
-                    { }
+            var images = await _context.SkyImages.Where(x => x.imageSet==id && x.selectedForTraining==false).Include(c => c.detectedObjects)
+                .ThenInclude(v => v.bbox).ToListAsync();
+            await DeleteImagesAsync(images);
 
-                }
-                else
-                {
-
-                    string storageConnection = _configuration.GetSection("myStorage").Value;
-                    CloudStorageAccount cloudStorageAccount = CloudStorageAccount.Parse(storageConnection);
-
-                    //create a block blob 
-                    CloudBlobClient cloudBlobClient = cloudStorageAccount.CreateCloudBlobClient();
-
-                    //create a container 
-                    CloudBlobContainer cloudBlobContainer = cloudBlobClient.GetContainerReference("found");
-                    //create a container 
-
-                    CloudBlockBlob cloudBlockBlob = cloudBlobContainer.GetBlockBlobReference(si.filename);
-                    await cloudBlockBlob.DeleteIfExistsAsync();
-                    cloudBlockBlob = cloudBlobContainer.GetBlockBlobReference(si.filename.Replace(".jpg", ".xml"));
-                    await cloudBlockBlob.DeleteIfExistsAsync();
-                }
-                _context.SkyImages.Remove(si);
-
-            }
-            await _context.SaveChangesAsync();
-
-            return null;
+            return NoContent();
         }
         //[HttpPost()]
         //public string UploadFile()

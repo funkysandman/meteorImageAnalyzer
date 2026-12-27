@@ -209,7 +209,15 @@ namespace meteorIngestApp.Controllers
                 client.BaseAddress = new Uri(webAPIurl);
                 //HTTP GET
                 var responseTask = client.GetAsync(String.Format("skyImages/fullnext/{0}", rank));
-                responseTask.Wait();
+                try
+                {
+                    responseTask.Wait();
+                }
+                catch (AggregateException ex) when (ex.InnerException is HttpRequestException || ex.InnerException is TaskCanceledException)
+                {
+                    _logger.LogError(ex.InnerException, "Could not reach the image service");
+                    return ReturnToImages("The image service could not be reached. Returning to the image list.", sortOrder, currentFilter, searchString, pageNumber);
+                }
 
                 var result = responseTask.Result;
                 if (result.IsSuccessStatusCode)
@@ -221,14 +229,35 @@ namespace meteorIngestApp.Controllers
                 }
                 else //web api sent error response 
                 {
-                    //log response status here..
-
-                    image = new skyImageWS.SkyImage();//should be empty
-
-                    ModelState.AddModelError(string.Empty, "Server error. Please contact administrator.");
+                    return ReturnToImages(DescribeNavigationFailure(result, "There are no more images."), sortOrder, currentFilter, searchString, pageNumber);
                 }
             }
             return RedirectToAction("Edit", new { id = image.SkyImageId, pageNumber = pageNumber });
+        }
+
+        private IActionResult ReturnToImages(string message, string sortOrder, string currentFilter, string searchString, int? pageNumber)
+        {
+            TempData["Message"] = message;
+            return RedirectToAction("Images", new { sortOrder = sortOrder, currentFilter = currentFilter ?? searchString, pageNumber = pageNumber });
+        }
+
+        // 404 from fullnext/fullprev means there is no further image; its body is only filled in when an image row exists but its file is missing
+        private string DescribeNavigationFailure(HttpResponseMessage result, string noMoreMessage)
+        {
+            if (result.StatusCode != System.Net.HttpStatusCode.NotFound)
+            {
+                _logger.LogError("Image service returned {StatusCode} while navigating", (int)result.StatusCode);
+                return "The image service returned an error. Returning to the image list.";
+            }
+
+            var detail = result.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            if (!String.IsNullOrWhiteSpace(detail) && detail.Contains("was not found"))
+            {
+                _logger.LogWarning("Navigation stopped: {Detail}", detail);
+                return "The next image's file is missing from storage. Returning to the image list.";
+            }
+
+            return noMoreMessage + " Returning to the image list.";
         }
         public IActionResult prev(int rank, string sortOrder, string currentFilter, string searchString, bool allImages, int? pageNumber)
         {
@@ -245,7 +274,15 @@ namespace meteorIngestApp.Controllers
                 client.BaseAddress = new Uri(webAPIurl);
                 //HTTP GET
                 var responseTask = client.GetAsync(String.Format("skyImages/fullprev/{0}", rank));
-                responseTask.Wait();
+                try
+                {
+                    responseTask.Wait();
+                }
+                catch (AggregateException ex) when (ex.InnerException is HttpRequestException || ex.InnerException is TaskCanceledException)
+                {
+                    _logger.LogError(ex.InnerException, "Could not reach the image service");
+                    return ReturnToImages("The image service could not be reached. Returning to the image list.", sortOrder, currentFilter, searchString, pageNumber);
+                }
 
                 var result = responseTask.Result;
                 if (result.IsSuccessStatusCode)
@@ -257,11 +294,7 @@ namespace meteorIngestApp.Controllers
                 }
                 else //web api sent error response 
                 {
-                    //log response status here..
-
-                    image = new skyImageWS.SkyImage();//should be empty
-
-                    ModelState.AddModelError(string.Empty, "Server error. Please contact administrator.");
+                    return ReturnToImages(DescribeNavigationFailure(result, "There are no earlier images."), sortOrder, currentFilter, searchString, pageNumber);
                 }
             }
             return RedirectToAction("Edit", new { id = image.SkyImageId, pageNumber = pageNumber });
